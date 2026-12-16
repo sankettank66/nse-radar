@@ -1,0 +1,33 @@
+name: Snapshot capture (fallback scheduler)
+
+# Vercel Hobby cron runs at most once/day, so snapshot capture (every
+# 5 min during market hours) is driven externally. PRIMARY: cron-job.org
+# hitting the same endpoint with the CRON_SECRET header. This workflow is
+# the redundant fallback — GitHub may delay scheduled runs by minutes at
+# peak times, which the collector tolerates (5-min slot floor + dedupe,
+# picks logged on first slot >= 09:20).
+#
+# Setup: add repository secret CRON_SECRET (same value as Vercel env).
+# Change DEPLOY_URL if your production domain differs.
+
+on:
+  schedule:
+    # 08:30–16:00 IST (03:00–10:30 UTC), Mon–Fri. Endpoint self-gates
+    # to actual market hours (09:15–15:30 IST) and weekends/holidays
+    # during holidays data is simply stale-skipped.
+    - cron: "*/5 3-10 * * 1-5"
+  workflow_dispatch:
+
+jobs:
+  capture:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Trigger snapshot capture
+        env:
+          DEPLOY_URL: https://nse-radar.vercel.app
+          CRON_SECRET: ${{ secrets.CRON_SECRET }}
+        run: |
+          curl -sS -X POST \
+            -H "Authorization: Bearer $CRON_SECRET" \
+            -H "Content-Type: application/json" \
+            "$DEPLOY_URL/api/scanner/capture" || true

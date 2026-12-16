@@ -64,6 +64,21 @@ export function TopPicks() {
     return () => clearInterval(id);
   }, [load]);
 
+  // Fallback snapshot scheduler: while this tab is open during market hours,
+  // ping the collector every 5 minutes. Server-side slot dedupe makes extra
+  // pings (or overlap with the external cron) harmless no-ops.
+  useEffect(() => {
+    if (!isMarketOpen()) return;
+    const pingCapture = () => {
+      fetch("/api/scanner/capture", { method: "POST", keepalive: true }).catch(() => {
+        // non-critical — external cron is the primary scheduler
+      });
+    };
+    pingCapture();
+    const id = setInterval(pingCapture, 5 * 60_000);
+    return () => clearInterval(id);
+  }, []);
+
   if (loading) {
     return (
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">

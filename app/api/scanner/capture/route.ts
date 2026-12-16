@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { connectDB } from "@/lib/mongodb";
 import { ScannerSnapshot, ScannerEntry } from "@/lib/models/scanner-snapshot";
 import { MarketSnapshot, RETENTION_DAYS } from "@/lib/models/market-snapshot";
+import { PickLog } from "@/lib/models/pick-log";
 import { extractSnapshotEntries } from "@/lib/api";
 import { consolidateFutures, aggregateOptionsActivity } from "@/lib/nse-data";
 import { enrichScannerData, computeConfluence } from "@/lib/scanner-engine";
@@ -27,15 +28,20 @@ export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
 /**
- * Snapshot collector. Triggered by:
- *   - Vercel Cron (GET, see vercel.json) — sub-daily schedules need Pro;
- *     on Hobby Vercel executes cron at most once/day, so also point an
- *     external scheduler (e.g. cron-job.org, free tier) at this URL.
- *   - Manual POST (scripts/test-capture.mjs, or a browser tab kept open).
+ * Snapshot collector. Vercel Hobby only runs cron once/day, so scheduling
+ * is external (all idempotent per 5-min IST slot — overlapping triggers
+ * from multiple schedulers are harmless):
+ *   - cron-job.org (free): POST/GET every 5 min, 09:00–15:35 IST Mon–Fri,
+ *     with `Authorization: Bearer <CRON_SECRET>`. Recommended primary.
+ *   - GitHub Actions (.github/workflows/capture-snapshots.yml): fallback,
+ *     may run several minutes late at peak times.
+ *   - Browser tab kept open on /picks or /: TopPicks POSTs capture every
+ *     5 min while the market is open (same-origin exemption below).
+ *   - Manual POST (scripts/test-capture.mjs).
  *
- * If CRON_SECRET is set, callers must send it as
+ * If CRON_SECRET is set, cron callers must send it as
  * `Authorization: Bearer <secret>` or `x-cron-secret: <secret>`.
- * Vercel Cron sends the Bearer token automatically when CRON_SECRET is set.
+ * (Vercel Pro cron, if ever enabled, sends the Bearer token automatically.)
  *
  * Writes, per 5-minute IST slot (idempotent — re-runs in the same slot are
  * no-ops):
@@ -55,7 +61,23 @@ function isAuthorized(request: NextRequest): boolean {
   if (!secret) return true; // dev/local only — set CRON_SECRET in production
   const bearer = request.headers.get("authorization")?.replace(/^Bearer\s+/i, "");
   const header = request.headers.get("x-cron-secret");
-  return bearer === secret || header === secret;
+  if (bearer === secret || header === secret) return true;
+  // Same-origin browser POST (dashboard kept open pings capture every 5 min
+  // as a fallback scheduler — see components/top-picks.tsx). The endpoint is
+  // idempotent per 5-min slot with upstream responses cached, so the abuse
+  // surface of this exemption is one snapshot write per slot. GET (external
+  // cron) still requires the secret.
+  if (request.method === "POST") {
+    const origin = request.headers.get("origin");
+    if (origin) {
+      try {
+        return new URL(origin).host === request.nextUrl.host;
+      } catch {
+        return false;
+      }
+    }
+  }
+  return false;
 }
 
 function computeSummary(enriched: EnrichedEntry[]) {
@@ -238,14 +260,24 @@ async function capture(request: NextRequest) {
   let picksLogged = 0;
   let followupsUpdated = 0;
   try {
-    if (timeSlot === "09:20") {
-      const payload = await computePicks(new Date(freshest));
-      picksLogged = await logPicksForSlot(payload, date, timeSlot);
+    // Log picks on the FIRST captured slot >= 09:20 (external schedulers can
+    // run minutes late; exactly-09:20 triggering would miss the whole day).
+    // Idempotent: only when no picks exist for the date yet.
+    if (timeSlot >= "09:20") {
+      const already = await PickLog.findOne({ date }).select("_id").lean();
+      if (!already) {
+        const payload = await computePicks(new Date(freshest));
+        picksLogged = await logPicksForSlot(payload, date, "09:20");
+      }
     }
-    const followup = FOLLOWUP_SLOTS.find((f) => f.slot === timeSlot);
-    if (followup) {
+    // Fill every follow-up whose target slot has passed and is still empty
+    // (late runs still capture a usable, if slightly delayed, premium).
+    const due = FOLLOWUP_SLOTS.filter((f) => timeSlot >= f.slot);
+    if (due.length > 0) {
       const futuresMap = new Map(futures.map((f) => [f.symbol, f]));
-      followupsUpdated = await updateTodayFollowups(followup.key, futuresMap, freshest);
+      for (const f of due) {
+        followupsUpdated += await updateTodayFollowups(f.key, futuresMap, freshest);
+      }
     }
   } catch (err) {
     console.error("[capture] picks hook failed:", err);

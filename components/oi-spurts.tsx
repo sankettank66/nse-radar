@@ -1,5 +1,6 @@
 "use client";
 
+import { useState } from "react";
 import type { OISpurtEntry } from "@/lib/types";
 import { formatPercent, formatPrice, formatVolume, getChangeColor } from "@/lib/utils";
 import {
@@ -22,10 +23,18 @@ interface OISpurtsProps {
   data: OISpurtEntry[];
 }
 
+const DEFAULT_VISIBLE = 25;
+
 export function OISpurts({ data }: OISpurtsProps) {
+  const [showAll, setShowAll] = useState(false);
+  const { sortedData, sort, toggleSort } = useSort(data ?? []);
   if (!data || data.length === 0) return null;
 
-  const { sortedData, sort, toggleSort } = useSort(data);
+  // Default view: strongest OI moves only (compact). "Show all" restores the
+  // full 200+ row table with sorting.
+  const visibleData = showAll
+    ? sortedData
+    : [...sortedData].sort((a, b) => Math.abs(b.avgInOI) - Math.abs(a.avgInOI)).slice(0, DEFAULT_VISIBLE);
 
   function SortIcon({ columnKey }: { columnKey: string }) {
     if (sort.key !== columnKey) return <span className="ml-1 text-muted-foreground/30">↕</span>;
@@ -38,7 +47,7 @@ export function OISpurts({ data }: OISpurtsProps) {
         <CardTitle className="text-[18px] font-semibold tracking-tight">
           OI Spurts
           <span className="text-muted-foreground font-normal text-sm ml-2">
-            {data.length}
+            {visibleData.length} of {data.length}
           </span>
         </CardTitle>
       </CardHeader>
@@ -86,7 +95,7 @@ export function OISpurts({ data }: OISpurtsProps) {
               </TableRow>
             </TableHeader>
             <TableBody>
-              {sortedData.map((entry, i) => (
+              {visibleData.map((entry, i) => (
                 <TableRow key={i} className="border-t border-border hover:bg-muted/50">
                   <TableCell className="font-medium text-sm">
                     {entry.symbol}
@@ -116,6 +125,16 @@ export function OISpurts({ data }: OISpurtsProps) {
             </TableBody>
           </Table>
         </div>
+        {data.length > DEFAULT_VISIBLE && (
+          <div className="px-6 py-3 border-t border-border">
+            <button
+              onClick={() => setShowAll((v) => !v)}
+              className="text-sm font-medium text-primary hover:underline cursor-pointer"
+            >
+              {showAll ? `Show top ${DEFAULT_VISIBLE} only` : `Show all ${data.length} rows`}
+            </button>
+          </div>
+        )}
       </CardContent>
     </Card>
   );

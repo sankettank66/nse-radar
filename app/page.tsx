@@ -2,12 +2,14 @@
 
 import { useMemo, useState } from "react";
 import { useNseData } from "@/hooks/use-nse-data";
+import { formatISTTime } from "@/lib/ist";
 import { SectorGrid } from "@/components/sector-grid";
 import { SectorDrilldown } from "@/components/sector-drilldown";
 import { PerformanceCharts } from "@/components/performance-charts";
 import { OISpurts } from "@/components/oi-spurts";
 import { Analytics } from "@/components/analytics";
 import { FnoAnalysis } from "@/components/fno-analysis";
+import { TopPicks } from "@/components/top-picks";
 import { ThemeToggle } from "@/components/theme-toggle";
 import { LiveTicker } from "@/components/live-ticker";
 import { SiteNav } from "@/components/site-nav";
@@ -25,6 +27,8 @@ export default function Home() {
     selectedSector,
     setSelectedSector,
     lastUpdated,
+    dataAsOf,
+    stale,
     refresh,
   } = useNseData();
 
@@ -49,9 +53,14 @@ export default function Home() {
             <LiveTicker />
           </div>
           <div className="flex items-center gap-2 sm:gap-3 text-sm text-muted-foreground">
-            {lastUpdated && (
+            {(dataAsOf ?? lastUpdated) && (
               <span className="hidden sm:inline text-muted-foreground text-[13px]">
-                Updated {lastUpdated.toLocaleTimeString("en-IN")}
+                as of {formatISTTime(dataAsOf ?? lastUpdated!)} IST
+                {stale && (
+                  <span className="ml-1.5 px-1.5 py-0.5 rounded text-[10px] font-semibold uppercase tracking-wider bg-amber-500/15 text-amber-500">
+                    stale
+                  </span>
+                )}
               </span>
             )}
             <div className="hidden sm:flex items-center gap-2">
@@ -115,6 +124,17 @@ export default function Home() {
           </div>
         ) : (
           <div className="flex flex-col gap-12">
+            <section id="picks">
+              <div className="mb-4">
+                <h2 className="text-xl font-semibold tracking-tight">9:20 Picks</h2>
+                <p className="text-sm text-muted-foreground mt-1">
+                  Top 3 CE / PE option-buying candidates after hard gates and sector confluence.{" "}
+                  <Link href="/picks" className="underline underline-offset-2 hover:text-foreground">Open full picks page</Link>
+                </p>
+              </div>
+              <TopPicks />
+            </section>
+
             <section id="sectors">
               <SectorGrid
                 sectors={sectors}

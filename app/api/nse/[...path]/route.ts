@@ -1,37 +1,63 @@
 import { NextRequest, NextResponse } from "next/server";
+import { fetchNseServer, isAllowedNsePath, NseUpstreamError } from "@/lib/nse/server";
+
+export const runtime = "nodejs";
+export const dynamic = "force-dynamic";
+
+const STATUS_BY_CODE: Record<NseUpstreamError["code"], number> = {
+  NSE_BLOCKED: 502,
+  NSE_RATE_LIMITED: 429,
+  NSE_NON_JSON: 502,
+  NSE_UPSTREAM: 502,
+  NSE_TIMEOUT: 504,
+};
 
 export async function GET(
-  _request: NextRequest,
-  { params }: { params: Promise<{ path: string[] }> }
+  request: NextRequest,
+  { params }: { params: Promise<{ path: string[] }> },
 ) {
   const { path } = await params;
-  const searchParams = _request.nextUrl.searchParams.toString();
   const pathStr = path.join("/");
-  const url = `https://www.nseindia.com/api/${pathStr}${searchParams ? `?${searchParams}` : ""}`;
+  const searchParams = request.nextUrl.searchParams.toString();
+  const pathWithQuery = `${pathStr}${searchParams ? `?${searchParams}` : ""}`;
+
+  if (!isAllowedNsePath(pathWithQuery)) {
+    return NextResponse.json(
+      { error: "Endpoint not allowlisted", code: "NOT_ALLOWLISTED" },
+      { status: 404 },
+    );
+  }
 
   try {
-    const response = await fetch(url, {
+    const { data, meta } = await fetchNseServer(pathWithQuery);
+    const ttlSeconds = pathWithQuery.startsWith("snapshot-derivatives") ? 20 : 30;
+
+    return NextResponse.json(data, {
       headers: {
-        "User-Agent":
-          "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-        Accept: "application/json",
-        Referer: "https://www.nseindia.com/",
+        // Provenance for "as of HH:MM:SS" UI labels and stale detection.
+        "X-NSE-Fetched-At": new Date(meta.fetchedAt).toISOString(),
+        "X-NSE-Stale": meta.stale ? "1" : "0",
+        "X-NSE-Cached": meta.cached ? "1" : "0",
+        "Cache-Control": `public, s-maxage=${ttlSeconds}, stale-while-revalidate=60`,
       },
     });
-
-    if (!response.ok) {
+  } catch (err) {
+    if (err instanceof NseUpstreamError) {
+      const status = STATUS_BY_CODE[err.code] ?? 502;
+      const headers: Record<string, string> = {};
+      if (err.code === "NSE_RATE_LIMITED") headers["Retry-After"] = "30";
       return NextResponse.json(
-        { error: `NSE API error: ${response.status}` },
-        { status: response.status }
+        {
+          error: err.message,
+          code: err.code,
+          upstreamStatus: err.upstreamStatus,
+        },
+        { status, headers },
       );
     }
-
-    const data = await response.json();
-    return NextResponse.json(data);
-  } catch {
     return NextResponse.json(
-      { error: "Failed to fetch from NSE API" },
-      { status: 502 }
+      { error: "Failed to fetch from NSE API", code: "NSE_UPSTREAM" },
+      { status: 502 },
     );
   }
 }

@@ -1,21 +1,61 @@
 import { NextRequest, NextResponse } from "next/server";
-import { connectDB, formatTimeSlot, formatDate } from "@/lib/mongodb";
+import { connectDB } from "@/lib/mongodb";
 import { ScannerSnapshot, ScannerEntry } from "@/lib/models/scanner-snapshot";
+import { MarketSnapshot, RETENTION_DAYS } from "@/lib/models/market-snapshot";
 import { extractSnapshotEntries } from "@/lib/api";
-import { consolidateFutures } from "@/lib/nse-data";
+import { consolidateFutures, aggregateOptionsActivity } from "@/lib/nse-data";
 import { enrichScannerData, computeConfluence } from "@/lib/scanner-engine";
-import type { OISpurtEntry, MostActiveUnderlyingEntry, SnapshotDerivativesResponse, OISpurtsData } from "@/lib/types";
+import { fetchNseServer, NseUpstreamError } from "@/lib/nse/server";
+import { computePicks, logPicksForSlot, updateTodayFollowups } from "@/lib/picks/server";
+import { FOLLOWUP_SLOTS } from "@/lib/config/picks";
+import {
+  floorToSlot,
+  formatISTTimeSlot,
+  istDateKey,
+  isMarketHoursIST,
+} from "@/lib/ist";
+import type {
+  AllIndexRow,
+  OISpurtsData,
+  SnapshotDerivativesResponse,
+  MostActiveUnderlyingEntry,
+  SectorIndex,
+} from "@/lib/types";
 import type { EnrichedEntry } from "@/lib/scanner-engine";
 
-function isMarketHours(): boolean {
-  const now = new Date();
-  const day = now.getUTCDay();
-  if (day === 0 || day === 6) return false;
+export const runtime = "nodejs";
+export const dynamic = "force-dynamic";
 
-  const istOffset = 5.5 * 60 * 60 * 1000;
-  const ist = new Date(now.getTime() + istOffset);
-  const total = ist.getUTCHours() * 60 + ist.getUTCMinutes();
-  return total >= 555 && total < 930;
+/**
+ * Snapshot collector. Triggered by:
+ *   - Vercel Cron (GET, see vercel.json) — sub-daily schedules need Pro;
+ *     on Hobby Vercel executes cron at most once/day, so also point an
+ *     external scheduler (e.g. cron-job.org, free tier) at this URL.
+ *   - Manual POST (scripts/test-capture.mjs, or a browser tab kept open).
+ *
+ * If CRON_SECRET is set, callers must send it as
+ * `Authorization: Bearer <secret>` or `x-cron-secret: <secret>`.
+ * Vercel Cron sends the Bearer token automatically when CRON_SECRET is set.
+ *
+ * Writes, per 5-minute IST slot (idempotent — re-runs in the same slot are
+ * no-ops):
+ *   1. MarketSnapshot — raw inputs for Phase 2+ baselines/signals.
+ *   2. Legacy ScannerSnapshot/ScannerEntry — keeps /scanner/history and
+ *      /scanner/leaderboard working unchanged.
+ *
+ * Refuses to persist STALE upstream data: a slot whose source datasets were
+ * served from the proxy's stale cache is skipped with 502, because writing
+ * yesterday's numbers under today's timestamp would poison every baseline.
+ */
+
+const HEADLINE_INDICES = new Set(["NIFTY 50", "NIFTY BANK", "INDIA VIX"]);
+
+function isAuthorized(request: NextRequest): boolean {
+  const secret = process.env.CRON_SECRET;
+  if (!secret) return true; // dev/local only — set CRON_SECRET in production
+  const bearer = request.headers.get("authorization")?.replace(/^Bearer\s+/i, "");
+  const header = request.headers.get("x-cron-secret");
+  return bearer === secret || header === secret;
 }
 
 function computeSummary(enriched: EnrichedEntry[]) {
@@ -50,57 +90,194 @@ function toEntryShape(e: EnrichedEntry, rank: number) {
   };
 }
 
-export async function POST(request: NextRequest) {
-  if (!isMarketHours()) {
+type IndexRow = { index: string; current: number; pChange: number; open: number; high: number; low: number };
+
+async function capture(request: NextRequest) {
+  if (!isAuthorized(request)) {
+    return NextResponse.json({ error: "unauthorized" }, { status: 401 });
+  }
+
+  const now = new Date();
+  if (!isMarketHoursIST(now)) {
     return NextResponse.json({ skipped: true, reason: "market closed" });
   }
 
-  try {
-    await connectDB();
+  await connectDB();
 
-    const origin = request.nextUrl.origin;
-    const fetcher = <T>(path: string) => fetch(`${origin}${path}`).then<T>((r) => { if (!r.ok) throw new Error(`NSE ${r.status}`); return r.json(); });
-
-    const [futuresRes, spurtsRes, underlyingRes] = await Promise.all([
-      fetcher<SnapshotDerivativesResponse>("/api/nse/snapshot-derivatives-equity?index=futures"),
-      fetcher<OISpurtsData>("/api/nse/live-analysis-oi-spurts-underlyings"),
-      fetcher<{ data: MostActiveUnderlyingEntry[] }>("/api/nse/live-analysis-most-active-underlying"),
+  // Server-to-server fetches via the hardened client — no HTTP loopback
+  // through our own /api/nse proxy (the old implementation did that).
+  const [futuresR, spurtsR, mostActiveR, sectorsR, allIndicesR, callsR, putsR] =
+    await Promise.all([
+      fetchNseServer<SnapshotDerivativesResponse>("snapshot-derivatives-equity?index=futures"),
+      fetchNseServer<OISpurtsData>("live-analysis-oi-spurts-underlyings"),
+      fetchNseServer<{ data: MostActiveUnderlyingEntry[] }>("live-analysis-most-active-underlying"),
+      fetchNseServer<SectorIndex[]>("heatmap-index?type=Sectoral%20Indices"),
+      // Headline indices incl. INDIA VIX via allIndices (heatmap
+      // type=Indices returns [] — verified 2026-12-17). Non-critical.
+      fetchNseServer<AllIndexRow[] | { data?: AllIndexRow[] }>("allIndices").catch(() => null),
+      fetchNseServer<SnapshotDerivativesResponse>("snapshot-derivatives-equity?index=calls-stocks-vol"),
+      fetchNseServer<SnapshotDerivativesResponse>("snapshot-derivatives-equity?index=puts-stocks-vol"),
     ]);
 
-    const stocks = consolidateFutures(extractSnapshotEntries(futuresRes));
+  const critical = [futuresR, spurtsR, mostActiveR, sectorsR, callsR, putsR];
+  if (critical.some((r) => r.meta.stale)) {
+    return NextResponse.json(
+      { skipped: true, reason: "stale upstream data — refusing to snapshot", code: "NSE_STALE" },
+      { status: 502 },
+    );
+  }
 
-    const spurtsMap = new Map<string, OISpurtEntry>();
-    for (const entry of spurtsRes.data) {
-      spurtsMap.set(entry.symbol, entry);
-    }
+  // Snapshot timestamp = when the freshest critical dataset was fetched,
+  // floored to the 5-minute slot. Slot identity is what dedupes re-runs.
+  const freshest = Math.max(...critical.map((r) => r.meta.fetchedAt));
+  const slotStart = floorToSlot(new Date(freshest), 5);
+  const date = istDateKey(slotStart);
+  const timeSlot = formatISTTimeSlot(slotStart);
 
-    let enriched = enrichScannerData(stocks, spurtsMap);
-    enriched = computeConfluence(enriched, underlyingRes.data);
+  const existing = await MarketSnapshot.findOne({ date, timeSlot }).select("_id").lean();
+  if (existing) {
+    return NextResponse.json({ skipped: true, reason: "slot already captured", date, timeSlot });
+  }
 
-    const now = new Date();
-    const timeSlot = formatTimeSlot(now);
-    const date = formatDate(now);
-    const entries = enriched.map((e, i) => toEntryShape(e, i + 1));
+  const futures = consolidateFutures(extractSnapshotEntries(futuresR.data));
+  const optionsActivity = aggregateOptionsActivity(
+    extractSnapshotEntries(callsR.data),
+    extractSnapshotEntries(putsR.data),
+  );
 
-    const snapshot = await ScannerSnapshot.create({
-      timestamp: now,
-      timeSlot,
-      date,
-      summary: computeSummary(enriched),
-      entries,
-    });
-
-    const entryDocs = entries.map((e) => ({
-      snapshotId: snapshot._id,
-      timestamp: now,
-      timeSlot,
-      date,
-      ...e,
+  const toIndexRows = (rows: SectorIndex[] | null | undefined): IndexRow[] =>
+    (rows ?? []).map((s) => ({
+      index: s.index,
+      current: s.current,
+      pChange: s.pChange,
+      open: s.open,
+      high: s.high,
+      low: s.low,
     }));
-    await ScannerEntry.insertMany(entryDocs);
 
-    return NextResponse.json({ captured: true, count: enriched.length, timeSlot, date });
+  const allIdxRows: AllIndexRow[] = Array.isArray(allIndicesR?.data)
+    ? allIndicesR.data
+    : (allIndicesR?.data?.data ?? []);
+  const headline: IndexRow[] = allIdxRows
+    .filter((r) => r && HEADLINE_INDICES.has(r.index))
+    .map((r) => ({
+      index: r.index,
+      current: r.last,
+      pChange: r.percentChange,
+      open: r.open,
+      high: r.high,
+      low: r.low,
+    }));
+
+  const marketDoc = {
+    timestamp: slotStart,
+    date,
+    timeSlot,
+    fetchedAt: {
+      futures: futuresR.meta.fetchedAt,
+      oiSpurts: spurtsR.meta.fetchedAt,
+      mostActive: mostActiveR.meta.fetchedAt,
+      sectors: sectorsR.meta.fetchedAt,
+      optionsActivity: Math.max(callsR.meta.fetchedAt, putsR.meta.fetchedAt),
+    },
+    indices: headline,
+    sectors: toIndexRows(sectorsR.data),
+    futures,
+    oiSpurts: spurtsR.data.data ?? [],
+    optionsActivity: optionsActivity.map((o) => ({
+      symbol: o.symbol,
+      callVolume: o.callVolume,
+      putVolume: o.putVolume,
+      callPremTurnover: o.callPremTurnover,
+      putPremTurnover: o.putPremTurnover,
+    })),
+    counts: {
+      futures: futures.length,
+      oiSpurts: spurtsR.data.data?.length ?? 0,
+      optionsActivity: optionsActivity.length,
+    },
+    expireAt: new Date(slotStart.getTime() + RETENTION_DAYS * 24 * 60 * 60 * 1000),
+  };
+  let marketSnapshotId: string | null = null;
+  try {
+    const created = await MarketSnapshot.create(marketDoc);
+    marketSnapshotId = String(created._id);
+  } catch (err: unknown) {
+    // Race with a concurrent trigger for the same slot — treat as duplicate.
+    if (typeof err === "object" && err !== null && (err as { code?: number }).code === 11000) {
+      return NextResponse.json({ skipped: true, reason: "slot already captured", date, timeSlot });
+    }
+    throw err;
+  }
+
+  // Legacy scanner collections (history/leaderboard pages). Upsert instead
+  // of create: the old code threw on a second call within the same minute.
+  const spurtsMap = new Map(spurtsR.data.data.map((s) => [s.symbol, s]));
+  let enriched = enrichScannerData(futures, spurtsMap);
+  enriched = computeConfluence(enriched, mostActiveR.data.data);
+  const entries = enriched.map((e, i) => toEntryShape(e, i + 1));
+
+  const legacy = await ScannerSnapshot.findOneAndUpdate(
+    { date, timeSlot },
+    {
+      $set: {
+        timestamp: slotStart,
+        summary: computeSummary(enriched),
+        entries,
+      },
+      $setOnInsert: { date, timeSlot },
+    },
+    { upsert: true, new: true },
+  );
+  await ScannerEntry.deleteMany({ date, timeSlot });
+  await ScannerEntry.insertMany(
+    entries.map((e) => ({ snapshotId: legacy._id, timestamp: slotStart, timeSlot, date, ...e })),
+  );
+
+  // Phase 6 hooks — never let validation logging fail the capture itself.
+  let picksLogged = 0;
+  let followupsUpdated = 0;
+  try {
+    if (timeSlot === "09:20") {
+      const payload = await computePicks(new Date(freshest));
+      picksLogged = await logPicksForSlot(payload, date, timeSlot);
+    }
+    const followup = FOLLOWUP_SLOTS.find((f) => f.slot === timeSlot);
+    if (followup) {
+      const futuresMap = new Map(futures.map((f) => [f.symbol, f]));
+      followupsUpdated = await updateTodayFollowups(followup.key, futuresMap, freshest);
+    }
+  } catch (err) {
+    console.error("[capture] picks hook failed:", err);
+  }
+
+  return NextResponse.json({
+    captured: true,
+    date,
+    timeSlot,
+    marketSnapshotId,
+    counts: marketDoc.counts,
+    indices: headline.map((r) => r.index),
+    picksLogged,
+    followupsUpdated,
+  });
+}
+
+export async function POST(request: NextRequest) {
+  try {
+    return await capture(request);
   } catch (error) {
+    if (error instanceof NseUpstreamError) {
+      return NextResponse.json(
+        { error: error.message, code: error.code, upstreamStatus: error.upstreamStatus },
+        { status: error.code === "NSE_RATE_LIMITED" ? 429 : 502 },
+      );
+    }
     return NextResponse.json({ error: String(error) }, { status: 500 });
   }
+}
+
+/** Vercel Cron issues GET requests. */
+export async function GET(request: NextRequest) {
+  return POST(request);
 }

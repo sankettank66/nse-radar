@@ -140,6 +140,46 @@ export interface ScannerEntry {
   underlyingValue: number;
 }
 
+/** Row from NSE `/api/allIndices` — the source for NIFTY 50 / NIFTY BANK / INDIA VIX. */
+export interface AllIndexRow {
+  index: string;
+  indexSymbol?: string;
+  last: number;
+  percentChange: number;
+  open: number;
+  high: number;
+  low: number;
+  previousClose: number;
+}
+
+/** One strike leg in the option-chain feeds. All fields optional: the feed
+ * shape is parsed defensively because after-hours responses are empty. */
+export interface OptionChainLeg {
+  lastPrice?: number;
+  bid?: number;
+  ask?: number;
+  impliedVolatility?: number;
+  openInterest?: number;
+  changeinOpenInterest?: number;
+  totalTradedVolume?: number;
+}
+
+export interface OptionChainRecord {
+  strikePrice: number;
+  expiryDate?: string;
+  CE?: OptionChainLeg;
+  PE?: OptionChainLeg;
+}
+
+export interface OptionChainEquitiesResponse {
+  records?: {
+    data?: OptionChainRecord[];
+    underlyingValue?: number;
+    timestamp?: string;
+  };
+  expiryDates?: string[];
+}
+
 export interface SignalEntry {
   symbol: string;
   direction: "bullish" | "bearish";

@@ -10,12 +10,38 @@ import type {
 
 const BASE_URL = "/api/nse";
 
-async function fetchNse<T>(url: string): Promise<T> {
+export interface NseFetchMeta {
+  /** Server-reported upstream fetch time (from X-NSE-Fetched-At), if present. */
+  fetchedAt: Date | null;
+  /** Upstream served stale cache after a failure. */
+  stale: boolean;
+}
+
+export async function fetchNseWithMeta<T>(url: string): Promise<{ data: T; meta: NseFetchMeta }> {
   const response = await fetch(url);
   if (!response.ok) {
-    throw new Error(`NSE API error: ${response.status} ${response.statusText}`);
+    let detail = "";
+    try {
+      const body = (await response.json()) as { error?: string; code?: string };
+      detail = body.code ? ` [${body.code}] ${body.error ?? ""}` : (body.error ?? "");
+    } catch {
+      detail = response.statusText;
+    }
+    throw new Error(`NSE API error: ${response.status}${detail ? ` — ${detail}` : ""}`);
   }
-  return response.json();
+  const fetchedAtRaw = response.headers.get("X-NSE-Fetched-At");
+  return {
+    data: (await response.json()) as T,
+    meta: {
+      fetchedAt: fetchedAtRaw ? new Date(fetchedAtRaw) : null,
+      stale: response.headers.get("X-NSE-Stale") === "1",
+    },
+  };
+}
+
+async function fetchNse<T>(url: string): Promise<T> {
+  const { data } = await fetchNseWithMeta<T>(url);
+  return data;
 }
 
 export function fetchSectorialIndices(): Promise<SectorIndex[]> {

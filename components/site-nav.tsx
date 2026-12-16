@@ -13,6 +13,8 @@ const SECTION_LINKS = [
 ];
 
 const PAGE_LINKS = [
+  { href: "/picks", label: "9:20 Picks" },
+  { href: "/results", label: "Results" },
   { href: "/oi-contracts", label: "OI Contracts" },
   { href: "/signals", label: "Signals" },
   { href: "/momentum", label: "Momentum" },
@@ -36,6 +38,8 @@ export function SiteNav() {
   }, []);
 
   function isPageActive(href: string): boolean {
+    if (href === "/picks") return pathname === "/picks";
+    if (href === "/results") return pathname === "/results";
     if (href === "/oi-contracts") return pathname === "/oi-contracts";
     if (href === "/signals") return pathname === "/signals";
     if (href === "/momentum") return pathname === "/momentum";

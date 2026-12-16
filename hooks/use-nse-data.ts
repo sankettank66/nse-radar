@@ -2,9 +2,9 @@
 
 import { useState, useEffect, useCallback, useRef } from "react";
 import {
-  fetchSectorialIndices,
   fetchSectorStocks,
   fetchOISpurts,
+  fetchNseWithMeta,
 } from "@/lib/api";
 import type { SectorIndex, SectorStock, OISpurtEntry } from "@/lib/types";
 import { isMarketOpen } from "@/lib/utils";
@@ -24,6 +24,10 @@ interface UseNseDataReturn {
   stocksLoading: boolean;
   error: string | null;
   lastUpdated: Date | null;
+  /** Server-reported upstream fetch time (X-NSE-Fetched-At) for the sector payload. */
+  dataAsOf: Date | null;
+  /** True when the proxy served stale cache after an upstream failure. */
+  stale: boolean;
   refresh: () => void;
 }
 
@@ -41,13 +45,19 @@ export function useNseData(
   const [stocksLoading, setStocksLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [lastUpdated, setLastUpdated] = useState<Date | null>(null);
+  const [dataAsOf, setDataAsOf] = useState<Date | null>(null);
+  const [stale, setStale] = useState(false);
   const intervalRef = useRef<ReturnType<typeof setInterval> | null>(null);
 
   const loadSectors = useCallback(async () => {
     try {
-      const data = await fetchSectorialIndices();
+      const { data, meta } = await fetchNseWithMeta<SectorIndex[]>(
+        "/api/nse/heatmap-index?type=Sectoral%20Indices"
+      );
       setSectors(data);
       setError(null);
+      setDataAsOf(meta.fetchedAt ?? new Date());
+      setStale(meta.stale);
     } catch (err) {
       setError(
         err instanceof Error ? err.message : "Failed to fetch sector data"
@@ -118,6 +128,8 @@ export function useNseData(
     stocksLoading,
     error,
     lastUpdated,
+    dataAsOf,
+    stale,
     refresh,
   };
 }

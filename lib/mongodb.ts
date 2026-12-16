@@ -60,17 +60,7 @@ export async function connectDB() {
   return cached.conn;
 }
 
-export function formatTimeSlot(date: Date): string {
-  const istOffset = 5.5 * 60 * 60 * 1000;
-  const ist = new Date(date.getTime() + istOffset);
-  const h = ist.getUTCHours();
-  const m = ist.getUTCMinutes();
-  return `${String(h).padStart(2, "0")}:${String(m).padStart(2, "0")}`;
-}
-
-export function formatDate(date: Date): string {
-  const y = date.getUTCFullYear();
-  const m = String(date.getUTCMonth() + 1).padStart(2, "0");
-  const d = String(date.getUTCDate()).padStart(2, "0");
-  return `${y}${m}${d}`;
-}
+// IST helpers live in lib/ist.ts. Re-exported here for existing imports.
+// NOTE: the previous formatDate used the UTC calendar day while
+// formatTimeSlot used IST — after 05:30 IST the two disagreed by a day.
+export { formatISTTimeSlot as formatTimeSlot, istDateKey as formatDate } from "@/lib/ist";
